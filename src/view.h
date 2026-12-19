@@ -7,7 +7,7 @@ int W=DefaultW,H=DefaultH;
 float scale=1;
 int px(int n){return int(n*scale+.5f);}
 constexpr int rowHeight=72,fileTop=110,historyTop=110,historyRowHeight=66;
-int fileBottom(){return H-224;}
+int fileBottom(){return H-230;}
 int footer(){return H-60;}
 int optionsTop(){return H-176;}
 int fileRows(){return max(1,(fileBottom()-fileTop-12)/rowHeight);}
@@ -151,13 +151,14 @@ struct Canvas{
         label(empty?L"添加文件":L"待分享文件 ("+to_wstring(files.size())+L")",21,58,W-261,42,21,fg,true);
         button(4,empty?L"＋ 选择文件":L"＋ 添加文件",W-(empty?150:237),62,128,32);
         if(empty){
-            int cx=W/2,y=fileTop+(h-130)/2;
+            int cx=W/2,y=fileTop+(h-159)/2;
             box(21,fileTop,W-42,h,dark?0xff1d2928:0xffeffafa,accent,10,true);
             target(6,21,fileTop,W-42,h);
             line(cx,y+15,cx,y+38,accent,3);line(cx-11,y+26,cx,y+15,accent,3);line(cx+11,y+26,cx,y+15,accent,3);
             line(cx-22,y+37,cx-22,y+49,accent,3);line(cx-22,y+49,cx+22,y+49,accent,3);line(cx+22,y+49,cx+22,y+37,accent,3);
             label(L"拖放文件到这里",21,y+58,W-42,35,21,accent,true,1);
-            label(L"或点击选择文件，支持多选",21,y+95,W-42,30,16,dim,false,1);
+            label(L"或点击选择文件，支持多选",21,y+95,W-42,27,16,dim,false,1);
+            label(L"不支持："+wstring(blockedExtensionsText),21,y+126,W-42,22,13,dim,false,1);
         }else{
             button(5,L"清空",W-99,62,77,32);
             box(21,fileTop,W-42,h,bg,edge,9);
@@ -168,7 +169,8 @@ struct Canvas{
                 fileRow(first+j,y,false);
             }
             scrollbar(fileTop+6,h-12,first,count,visible);
-            if(count>visible)label(L"滚轮或 ↑ ↓ 查看更多",21,fileBottom()+2,W-42,18,12,dim,false,2);
+            label(L"不支持："+wstring(blockedExtensionsText),21,fileBottom()+1,W-188,18,12,dim);
+            if(count>visible)label(L"滚轮或 ↑ ↓ 查看更多",W-165,fileBottom()+1,144,18,12,dim,false,2);
         }
         settings();
         label(empty?L"未选择文件":summary(),21,footer(),W-213,41,16,dim);
@@ -184,13 +186,30 @@ struct Canvas{
         int bar=W-74;
         box(37,198,bar,8,muted,0,4);
         if(pct)box(37,198,max(8,bar*pct/100),8,accent,0,4);
-        label(one?sizeText(bytes*pct/100)+L" / "+sizeText(bytes):L"按已上传文件数计算",37,213,W-220,32,14,dim);
-        if(one&&pct&&pct<100){
+        bool moving=uploadPhase==TransferPhase::Transferring;
+        bool confirming=uploadPhase==TransferPhase::Confirming;
+        wstring transferred=one?sizeText(bytes*pct/100)+L" / "+sizeText(bytes)
+            : L"已传输 "+to_wstring(sentFiles)+L" / "+to_wstring(files.size())+L" 项";
+        label(transferred,37,213,W-220,32,14,dim);
+        wstring speed;
+        if(one&&moving&&pct&&pct<100){
             double seconds=max(.001,(GetTickCount64()-started)/1000.);
-            label(L"约 "+sizeText(ULONGLONG(bytes*pct/100./seconds))+L"/s",W-200,213,160,32,14,dim,false,2);
+            speed=L"约 "+sizeText(ULONGLONG(bytes*pct/100./seconds))+L"/s";
+        }else if(!one&&moving){
+            if(!sentFiles||!transferStarted)speed=L"等待首个文件";
+            else{
+                double seconds=max(.25,(GetTickCount64()-transferStarted)/1000.);
+                double rate=sentFiles/seconds;
+                wchar_t value[48]{};
+                if(rate<1)swprintf_s(value,L"平均 %.1f 项/分钟",rate*60);
+                else swprintf_s(value,L"平均 %.1f 项/秒",rate);
+                speed=value;
+            }
         }
+        label(speed,W-200,213,160,32,14,dim,false,2);
         settings();
-        label(stop?L"正在停止…":pct==100?L"正在确认分享链接…":L"正在上传 "+to_wstring(files.size())+L" 个文件",21,footer(),W-187,41,16,dim);
+        label(stop?L"正在停止…":confirming?(one?L"正在确认分享链接…":L"正在确认合集和分享设置…")
+            :moving?L"正在传输文件…":one?L"正在准备上传…":L"正在创建合集…",21,footer(),W-187,41,16,dim);
         button(11,L"取消上传",W-132,footer(),111,41,false,!stop);
     }
     void success(){
@@ -201,8 +220,7 @@ struct Canvas{
         label(L"有效期",21,177,95,34,16,dim);label(expiry(),124,177,130,34,16,fg);
         label(L"下载次数",21,226,95,34,16,dim);label(cap(),124,226,130,34,16,fg);
         box(W-186,115,165,165,0xffffffff,edge,9);
-        using QR=qrcodegen::QrCode;
-        auto qr=QR::encodeText(winrt::to_string(winrt::hstring(linkText)).c_str(),QR::Ecc::MEDIUM);
+        auto qr=makeQr(linkText);
         int n=qr.getSize(),unit=max(1,px(161)/(n+8));
         auto saved=g.Save();g.ResetTransform();g.SetSmoothingMode(SmoothingModeNone);
         SolidBrush ink(0xff000000);
@@ -216,6 +234,7 @@ struct Canvas{
         target(12,21,top,W-42,38);
         label(note,21,top+44,W-42,34,15,accent);
         button(14,L"继续分享",21,footer(),111,41);
+        button(15,L"保存二维码",(W-120)/2-10,footer(),120,41);
         button(13,L"复制链接",W-177,footer(),156,41,true);
     }
     void past(){
@@ -337,13 +356,15 @@ void act(int id){
     }
     if(busy){if(id==11){stop=true;refresh();}return;}
     if(id==12||id==13){copied();return;}
+    if(id==15){saveQr();return;}
     if(id==5||id==14){files.clear();update();return;}
     if(!linkText.empty())return;
     if(id==4||id==6)pick();
     if(id==7||id==8)menu(id==8);
     if(id>=100&&id-100<int(files.size())){files.erase(files.begin()+id-100);update();}
     if(id==10&&!files.empty()){
-        busy=true;stop=false;pct=0;started=GetTickCount64();status(L"");
+        busy=true;stop=false;pct=0;sentFiles=0;uploadPhase=TransferPhase::Preparing;transferStarted=0;
+        started=GetTickCount64();status(L"");
         try{worker=thread(upload,days,caps[limit]);}
         catch(...){busy=false;status(L"无法启动上传线程。");}
     }

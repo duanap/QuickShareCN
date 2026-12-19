@@ -21,7 +21,6 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
-#include <wininet.h>
 #include <windowsx.h>
 #include "../imports/qr/qrcodegen.hpp"
 #include <chrono>
@@ -42,7 +41,7 @@ atomic_bool stop;
 thread worker;
 ULONGLONG started,bytes;
 bool busy;
-struct Result {wstring link,message,expires;};
+struct Result {wstring link,message,expires,detail;};
 struct Handle {
     HANDLE h=nullptr;
     ~Handle(){reset();}
@@ -52,6 +51,9 @@ struct Handle {
 };
 void check(bool ok,const wchar_t* msg){if(!ok)throw msg;}
 int pct=0,days=1,limit=0,first=0;
+TransferPhase uploadPhase=TransferPhase::Preparing;
+unsigned sentFiles=0;
+ULONGLONG transferStarted=0;
 bool dark=false;
 wstring note;
 #include "history.h"
@@ -136,6 +138,56 @@ bool copyLink(const wstring& value){
     CloseClipboard();
     return ok;
 }
+qrcodegen::QrCode makeQr(const wstring& value){
+    check(validLink(value,value.starts_with(L"https://storage.to/c/")),L"分享链接无效。");
+    return qrcodegen::QrCode::encodeText(winrt::to_string(winrt::hstring(value)).c_str(),qrcodegen::QrCode::Ecc::MEDIUM);
+}
+bool writeQrPng(const wstring& value,const fs::path& path){
+    using namespace Gdiplus;
+    auto qr=makeQr(value);
+    int modules=qr.getSize(),pixelsPerModule=max(5,512/(modules+8)),edge=(modules+8)*pixelsPerModule;
+    Bitmap image(edge,edge,PixelFormat24bppRGB);
+    {
+    Graphics canvas(&image);
+    if(canvas.GetLastStatus()!=Ok||canvas.Clear(Color(0xffffffff))!=Ok)return false;
+    canvas.SetSmoothingMode(SmoothingModeNone);
+    SolidBrush ink(0xff000000);
+    for(int y=0;y<modules;y++)
+        for(int x=0;x<modules;x++)
+            if(qr.getModule(x,y))canvas.FillRectangle(&ink,(x+4)*pixelsPerModule,(y+4)*pixelsPerModule,pixelsPerModule,pixelsPerModule);
+    canvas.Flush(FlushIntentionSync);
+    }
+    // Windows GDI+ built-in PNG encoder.
+    static constexpr CLSID png={0x557cf406,0x1a04,0x11d3,{0x9a,0x73,0x00,0x00,0xf8,0x1e,0xf3,0x2e}};
+    return image.Save(path.c_str(),&png,nullptr)==Ok;
+}
+void saveQr(){
+    if(linkText.empty())return;
+    try{
+        winrt::com_ptr<IFileSaveDialog> d;
+        check(SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(d.put()))),L"无法打开保存窗口。");
+        static constexpr COMDLG_FILTERSPEC formats[]={{L"PNG 图片",L"*.png"}};
+        d->SetFileTypes(1,formats);
+        d->SetDefaultExtension(L"png");d->SetFileName(L"QuickShareCN-分享二维码.png");
+        d->SetTitle(L"保存分享二维码");
+        d->SetOptions(FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_OVERWRITEPROMPT|FOS_DONTADDTORECENT|FOS_NOCHANGEDIR);
+        auto result=d->Show(dlg);
+        if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;
+        check(SUCCEEDED(result),L"无法选择保存位置。");
+        winrt::com_ptr<IShellItem> item;
+        PWSTR value=nullptr;
+        check(SUCCEEDED(d->GetResult(item.put()))&&SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&value)),L"无法读取保存路径。");
+        unique_ptr<wchar_t,decltype(&CoTaskMemFree)> chosen(value,CoTaskMemFree);
+        fs::path target(chosen.get());
+        auto ext=target.extension().wstring();
+        for(auto& c:ext)c=towlower(c);
+        check(ext==L".png",L"请选择 .png 文件名。");
+        check(!target.native().starts_with(L"\\")&&GetDriveTypeW(target.root_path().c_str())!=DRIVE_REMOTE,L"请选择本机磁盘来保存二维码。");
+        check(writeQrPng(linkText,target),L"未能保存 PNG，请检查目录权限。");
+        status(L"✓  二维码已保存为 PNG。");
+    }catch(const wchar_t* error){MessageBoxW(dlg,error,L"保存二维码",MB_ICONWARNING);}
+    catch(...){MessageBoxW(dlg,L"未能保存二维码。",L"保存二维码",MB_ICONWARNING);}
+}
 NOTIFYICONDATAW icon{sizeof(NOTIFYICONDATAW)};
 void notify(const wchar_t* msg){
     icon.hWnd=dlg;icon.uID=1;
@@ -160,6 +212,67 @@ wstring parse(const string& output,bool group,DWORD code,wstring* expiry=nullptr
     check(validLink(url,group)&&!expires.empty(),L"返回地址或到期信息异常。");
     if(expiry)*expiry=move(expires);
     return url;
+}
+wstring safeFailureName(wstring name){
+    if(auto slash=name.find_last_of(L"/\\");slash!=name.npos)name.erase(0,slash+1);
+    erase_if(name,[](wchar_t ch){return ch<32||(ch>=0x202a&&ch<=0x202e)||(ch>=0x2066&&ch<=0x2069);});
+    if(name.size()>70){name.resize(70);name+=L"…";}
+    return name.empty()?L"未命名文件":name;
+}
+Result uploadResult(const string& output,const string& errors,DWORD code,const TransferMeter& meter){
+    Result result;
+    auto payload=output.rfind("\n{");
+    JsonObject json{nullptr};
+    bool structured=false;
+    try{
+        structured=JsonObject::TryParse(winrt::to_hstring(output.substr(payload==string::npos?0:payload+1)),json);
+        if(structured&&json.HasKey(L"failed")){
+            auto failed=json.GetNamedArray(L"failed");
+            if(failed.Size()){
+                result.message=L"部分文件未能分享（"+to_wstring(failed.Size())+L" 项失败）。";
+                result.detail=L"未复制或保存不完整的合集链接，也没有重传。请先核对以下文件：";
+                for(unsigned i=0;i<min<unsigned>(failed.Size(),6);i++){
+                    auto row=failed.GetAt(i).GetObject();
+                    result.detail+=L"\n• "+safeFailureName(wstring(row.GetNamedString(L"filename",L"")));
+                    auto why=winrt::to_string(row.GetNamedString(L"reason",L""));
+                    if(serverRejectsType(why))result.detail+=L"：storage.to 不支持此类型";
+                    else if(auto http=httpStatus(why))result.detail+=L"（HTTP "+to_wstring(http)+L"）";
+                }
+                if(failed.Size()>6)result.detail+=L"\n另有 "+to_wstring(failed.Size()-6)+L" 项。";
+                return result;
+            }
+        }
+        if(!code&&structured){
+            if(!meter.batchComplete()){
+                result.message=L"合集未能核对为完整，未复制链接。";
+                result.detail=L"应传输 "+to_wstring(meter.expected)+L" 项，CLI 确认的待入合集数量为 "+
+                    (meter.confirmedInput<0?wstring(L"未知"):to_wstring(meter.confirmedInput))+L"。没有重新上传。";
+                return result;
+            }
+            result.link=parse(output,meter.expected>1,0,&result.expires);
+            return result;
+        }
+    }catch(...){}
+    wstring stage;
+    switch(reportFailure(errors,meter.phase)){
+        case FailurePhase::CreateCollection:stage=L"创建合集失败";break;
+        case FailurePhase::Initialize:stage=L"获取上传配置失败";break;
+        case FailurePhase::NetworkTransfer:stage=L"传输文件失败";break;
+        case FailurePhase::Confirm:stage=L"服务端确认文件失败";break;
+        case FailurePhase::Settings:stage=L"设置有效期或下载次数失败";break;
+        case FailurePhase::Finalize:stage=L"服务端未能完成合集";break;
+        case FailurePhase::FileType:stage=L"storage.to 拒绝了文件类型";break;
+        default:stage=L"未能确认分享结果";break;
+    }
+    result.message=stage;
+    if(auto http=httpStatus(errors))result.message+=L"（HTTP "+to_wstring(http)+L"）";
+    result.message+=L"。";
+    if(errors.find("(upload removed)")!=errors.npos)result.detail=L"上传工具报告已移除这次上传。";
+    else if(errors.find("could not be removed")!=errors.npos)result.detail=L"上传工具无法确认清理成功；部分文件可能仍在远端。";
+    else if(meter.phase==TransferPhase::Transferring||meter.phase==TransferPhase::Confirming)
+        result.detail=L"部分数据可能已到达远端。未生成可用的完整分享链接。";
+    result.detail+=(result.detail.empty()?L"":L"\n")+wstring(L"没有自动重传。");
+    return result;
 }
 wstring cliPath(){
     wchar_t path[32768]{};
@@ -201,48 +314,39 @@ void upload(int days,int cap){
         check(!stop,L"已取消。");
         check(CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi),L"无法启动 CLI。");
         proc.h=pi.hProcess;th.h=pi.hThread;wr.reset();errWrite.reset();
-        string out,line,errors;
-        int last=-1;
+        string out,errors;
+        TransferMeter meter{static_cast<unsigned>(files.size())};
+        auto report=[](const auto& m){
+            PostMessageW(dlg,Progress,static_cast<WPARAM>(m.phase)*128+m.pct,static_cast<LPARAM>(m.sent));
+        };
+        auto drain=[&](HANDLE pipe,string& to,bool progress){
+            DWORD avail=0,read=0;char data[8192];
+            if(!PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)||!avail||
+                !ReadFile(pipe,data,min<DWORD>(avail,sizeof(data)),&read,nullptr)||!read)return false;
+            to.append(data,read);
+            size_t high=progress?2097152:65536;
+            if(to.size()>high)to.erase(0,high/2);
+            if(progress)meter.feed(string_view(data,read),report);
+            return true;
+        };
         for(;;){
             if(stop){
                 TerminateProcess(proc.h,1);
                 WaitForSingleObject(proc.h,INFINITE);
-                throw L"已停止本地上传。远端可能保留部分数据。";
+                throw L"已停止本地上传，远端可能保留部分数据。";
             }
-            DWORD errAvail=0;
-            char errBuf[4096];
-            if(PeekNamedPipe(errRead.h,nullptr,0,nullptr,&errAvail,nullptr)&&errAvail&&
-                ReadFile(errRead.h,errBuf,min<DWORD>(errAvail,sizeof(errBuf)),&got,nullptr)){
-                errors.append(errBuf,got);
-                if(errors.size()>65536)errors.erase(0,32768);
-            }
-            DWORD avail=0;
-            if(!PeekNamedPipe(rd.h,nullptr,0,nullptr,&avail,nullptr))break;
-            if(!avail){WaitForSingleObject(proc.h,40);continue;}
-            char buf[8192];
-            if(!ReadFile(rd.h,buf,min<DWORD>(avail,sizeof(buf)),&got,nullptr)||!got)break;
-            out.append(buf,got);
-            if(out.size()>2097152)out.erase(0,1048576);
-            for(DWORD i=0;i<got;i++){
-                if(buf[i]=='\r'||buf[i]=='\n')line.clear();
-                else if(line.size()<512)line+=buf[i];
-                if(buf[i]==')'||buf[i]=='s'){
-                    int p=percent(line);
-                    if(p>=0&&p!=last){PostMessageW(dlg,Progress,p,0);last=p;}
+            bool gotOut=drain(rd.h,out,true),gotErr=drain(errRead.h,errors,false);
+            if(WaitForSingleObject(proc.h,gotOut||gotErr?0:40)==WAIT_OBJECT_0){
+                for(;;){
+                    bool a=drain(rd.h,out,true),b=drain(errRead.h,errors,false);
+                    if(!a&&!b)break;
                 }
+                break;
             }
         }
-        WaitForSingleObject(proc.h,INFINITE);
+        if(meter.finishLine())report(meter);
         DWORD code=1;GetExitCodeProcess(proc.h,&code);
-        for(DWORD pending=0;PeekNamedPipe(errRead.h,nullptr,0,nullptr,&pending,nullptr)&&pending;){
-            char buf[4096];if(!ReadFile(errRead.h,buf,min<DWORD>(pending,sizeof(buf)),&got,nullptr)||!got)break;
-            errors.append(buf,got); if(errors.size()>65536)errors.erase(0,32768);
-        }
-        if(code&&(serverRejectsType(errors)||serverRejectsType(out)))
-            throw L"storage.to 拒绝了不支持的文件类型。请移除该文件再试。";
-        if(code&&!InternetGetConnectedState(&connection,0))
-            throw L"网络连接已中断，远端状态未知。请检查连接。";
-        result->link=parse(out,files.size()>1,code,&result->expires);
+        *result=uploadResult(out,errors,code,meter);
     }catch(const wchar_t* msg){result->message=msg;}
     catch(...){result->message=L"未能确认上传结果，请勿盲目重传。";}
     PostMessageW(dlg,Finish,0,(LPARAM)result);
@@ -324,12 +428,19 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
         }
         if(w==VK_ESCAPE){if(history::panel)toggleHistory();else SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
         break;
-    case Progress:pct=int(w);refresh();return TRUE;
+    case Progress:
+        pct=static_cast<int>(w%128);sentFiles=static_cast<unsigned>(l);
+        uploadPhase=static_cast<TransferPhase>(w/128);
+        if(!transferStarted&&uploadPhase==TransferPhase::Transferring)transferStarted=GetTickCount64();
+        refresh();return TRUE;
     case Finish:{
         worker.join();busy=false;focusId=0;
         unique_ptr<Result> result((Result*)l);
         linkText=result->link;
-        if(linkText.empty()){status(result->message);notify(L"上传未完成，请查看窗口。");}
+        if(linkText.empty()){
+            status(result->message);notify(L"上传未完成，请查看窗口。");
+            if(!result->detail.empty())MessageBoxW(dlg,(result->message+L"\n\n"+result->detail).c_str(),L"分享未完成",MB_ICONWARNING);
+        }
         else{
             bool saved=history::record(linkText,result->expires,static_cast<int>(files.size()));
             copied();notify(note.c_str());
@@ -363,6 +474,45 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
             try{parse(bad,false,0);return 2;}catch(...){}
         }
         try{parse(one,false,1);return 3;}catch(...){}
+
+        {
+            const string ok=R"(Initializing 9 files...
+Uploading 9 files (6 concurrent)...
+  Uploaded 9/9 files
+Confirming 9 files...
+{"is_collection":true,"collection":{"url":"https://storage.to/c/fixture","expires_at":"2034-01-01T00:00:00Z"}})";
+            auto meterFor=[](const string& output){TransferMeter m(9);m.feed(output,[](const auto&){});m.finishLine();return m;};
+            auto full=uploadResult(ok,"",0,meterFor(ok));
+            if(full.link!=L"https://storage.to/c/fixture"||full.expires!=L"2034-01-01T00:00:00Z")return 26;
+            string partial=ok;
+            partial.replace(partial.find("9/9"),3,"8/9");
+            partial.replace(partial.find("Confirming 9"),12,"Confirming 8");
+            partial.pop_back();
+            partial+=R"(,"failed":[{"filename":"C:\\synthetic\\image 04.png","reason":"rejected (HTTP 403)"}]})";
+            auto some=uploadResult(partial,"",1,meterFor(partial));
+            if(!some.link.empty()||some.detail.find(L"image 04.png")==some.detail.npos||some.detail.find(L"synthetic")!=some.detail.npos)return 27;
+            auto mislabeled=uploadResult(ok,"",0,meterFor("Confirming 8 files..."));
+            if(!mislabeled.link.empty())return 28;
+            auto init=uploadResult("","failed to init batch: server error (HTTP 429)",1,TransferMeter(9));
+            auto settings=uploadResult("","failed to set collection expiry: HTTP 403 (upload removed)",1,meterFor(ok));
+            auto finalize=uploadResult("","failed to finalize collection: server error (HTTP 503)",1,meterFor(ok));
+            if(init.message.find(L"HTTP 429")==init.message.npos||settings.detail.find(L"已移除")==settings.detail.npos||
+                finalize.message.find(L"HTTP 503")==finalize.message.npos)return 29;
+        }
+        {
+            wchar_t temp[MAX_PATH]{},name[MAX_PATH]{};
+            if(!GetTempPathW(MAX_PATH,temp)||!GetTempFileNameW(temp,L"qrc",0,name)||!DeleteFileW(name))return 30;
+            fs::path path=name;path+=L".png";
+            struct QrFixture{fs::path file;~QrFixture(){DeleteFileW(file.c_str());}} fixture{path};
+            if(!writeQrPng(L"https://storage.to/c/offline-fixture",path))return 31;
+            Gdiplus::Bitmap png(path.c_str());
+            GUID format{};
+            Gdiplus::Color white,black;
+            int unit=int(png.GetWidth())/(makeQr(L"https://storage.to/c/offline-fixture").getSize()+8);
+            if(png.GetLastStatus()!=Gdiplus::Ok||png.GetRawFormat(&format)!=Gdiplus::Ok||format!=Gdiplus::ImageFormatPNG||
+                png.GetWidth()!=png.GetHeight()||unit<5||png.GetPixel(1,1,&white)!=Gdiplus::Ok||white.GetValue()!=0xffffffff||
+                png.GetPixel(unit*4+1,unit*4+1,&black)!=Gdiplus::Ok||black.GetValue()!=0xff000000)return 32;
+        }
         HWND testWindow=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,dialog);
         if(!testWindow||!SendMessageW(testWindow,WM_GETICON,ICON_BIG,0))return 13;
         RECT bounds{};GetClientRect(testWindow,&bounds);
@@ -389,7 +539,8 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
             busy=true;pct=65;ui::render(dc);
             if(ui::hit(ui::px(ui::W-80),ui::px(ui::footer()+20))!=11||!targetsFit())return 9;
             busy=false;linkText=L"https://storage.to/c/test";ui::render(dc);
-            if(ui::hit(ui::px(ui::W-80),ui::px(ui::footer()+20))!=13||!targetsFit())return 10;
+            if(ui::hit(ui::px(ui::W-80),ui::px(ui::footer()+20))!=13||!targetsFit()||
+                ui::hit(ui::px(ui::W/2),ui::px(ui::footer()+20))!=15)return 10;
             history::rows.assign(8,{L"https://storage.to/c/test",L"2034-06-01T05:00:00Z",history::now(),2});
             history::panel=true;history::offset=0;ui::render(dc);if(!targetsFit())return 18;
             ui::scroll(25);

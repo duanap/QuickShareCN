@@ -66,3 +66,67 @@ inline std::optional<std::chrono::sys_seconds> expiryTime(std::wstring_view s){
     }
     return sys_days(date)+hours(h)+minutes(min)+seconds(sec)-minutes(offset);
 }
+
+
+inline constexpr std::wstring_view blockedExtensionsText=L".exe、.scr、.com、.pif、.apk、.ipa";
+
+enum class TransferPhase { Preparing, Transferring, Confirming };
+struct TransferMeter{
+    explicit TransferMeter(unsigned count):expected(count){}
+    unsigned expected;
+    unsigned sent=0;
+    int confirmedInput=-1;
+    int pct=0;
+    TransferPhase phase=TransferPhase::Preparing;
+    std::string line;
+    bool finishLine(){
+        unsigned done=0,total=0;int end=0;
+        auto oldPhase=phase;auto oldSent=sent;auto oldPct=pct;
+        if(expected>1){
+            if(std::sscanf(line.c_str(),"Uploading %u files (6 concurrent)...%n",&total,&end)==1&&end&&total==expected)
+                phase=std::max(phase,TransferPhase::Transferring);
+            else if(std::sscanf(line.c_str()," Uploaded %u/%u files%n",&done,&total,&end)==2&&end&&total==expected&&done<=total){
+                sent=std::max(sent,done);
+                phase=std::max(phase,TransferPhase::Transferring);
+                pct=static_cast<int>(100ull*sent/expected);
+            }else if(std::sscanf(line.c_str(),"Confirming %u files...%n",&done,&end)==1&&end&&done<=expected){
+                confirmedInput=static_cast<int>(done);
+                phase=TransferPhase::Confirming;
+            }
+        }else if(int p=percent(line);p>=0){
+            pct=std::max(pct,p);
+            phase=pct==100?TransferPhase::Confirming:TransferPhase::Transferring;
+        }
+        line.clear();
+        return oldPhase!=phase||oldSent!=sent||oldPct!=pct;
+    }
+    template<class Report> void feed(std::string_view chunk,Report report){
+        for(char ch:chunk){
+            if(ch=='\r'||ch=='\n'){if(finishLine())report(*this);}
+            else if(line.size()<700)line+=ch;
+        }
+    }
+    bool batchComplete()const{return expected<=1||(sent==expected&&confirmedInput==static_cast<int>(expected));}
+};
+enum class FailurePhase { Unknown, CreateCollection, Initialize, NetworkTransfer, Confirm, Settings, Finalize, FileType };
+inline FailurePhase reportFailure(std::string_view diagnostic,TransferPhase stage){
+    if(serverRejectsType(diagnostic))return FailurePhase::FileType;
+    auto says=[&](std::string_view needle){return diagnostic.find(needle)!=diagnostic.npos;};
+    if(says("failed to create collection"))return FailurePhase::CreateCollection;
+    if(says("failed to init batch")||says("failed to initialize upload"))return FailurePhase::Initialize;
+    if(says("failed to confirm batch")||says("failed to confirm upload"))return FailurePhase::Confirm;
+    if(says("failed to set collection expiry")||says("failed to set collection max-downloads")||says("failed to set max downloads"))return FailurePhase::Settings;
+    if(says("failed to finalize collection"))return FailurePhase::Finalize;
+    if(says("upload failed (HTTP ")||says("part upload timed out")||says("connection reset")||says("i/o timeout")){
+        if(stage==TransferPhase::Transferring)return FailurePhase::NetworkTransfer;
+    }
+    return FailurePhase::Unknown;
+}
+inline int httpStatus(std::string_view diagnostic){
+    auto at=diagnostic.find("HTTP ");
+    if(at==diagnostic.npos||diagnostic.size()<at+8)return 0;
+    auto num=diagnostic.substr(at+5,3);
+    if(num.find_first_not_of("0123456789")!=num.npos)return 0;
+    auto status=(num[0]-'0')*100+(num[1]-'0')*10+num[2]-'0';
+    return status>=400&&status<=599?status:0;
+}
