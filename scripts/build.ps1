@@ -18,7 +18,7 @@ $num="$($Matches[1]).$($Matches[2]).$($Matches[3]).$([int]$Matches[4])"
 [IO.File]::WriteAllBytes("$PWD/app.ico",[Convert]::FromBase64String((Get-Content resources/app.ico.b64 -Raw)))
 rc /nologo /I . /fo ui.res resources/ui.rc
 if ($LASTEXITCODE) {throw 'resources'}
-cl /nologo /std:c++20 /EHsc /MT /O2 /utf-8 /DUNICODE /D_UNICODE /Fe:dist\QuickShareCN.exe src/main.cpp imports/qr/qrcodegen.cpp ui.res /link /manifest:no /subsystem:windows user32.lib comctl32.lib ole32.lib shell32.lib uuid.lib windowsapp.lib gdi32.lib gdiplus.lib dwmapi.lib advapi32.lib wininet.lib
+cl /nologo /std:c++20 /EHsc /MT /O2 /utf-8 /DUNICODE /D_UNICODE /Fe:dist\QuickShareCN.exe src/main.cpp imports/qr/qrcodegen.cpp ui.res /link /manifest:no /subsystem:windows user32.lib comctl32.lib ole32.lib shell32.lib uuid.lib windowsapp.lib gdi32.lib gdiplus.lib dwmapi.lib advapi32.lib wininet.lib crypt32.lib
 if ($LASTEXITCODE) {throw 'application build'}
 $p=Start-Process .\dist\QuickShareCN.exe -ArgumentList '--self-test' -Wait -PassThru
 if ($p.ExitCode) {throw 'result parsing'}
