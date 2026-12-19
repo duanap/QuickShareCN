@@ -1,0 +1,21 @@
+name: Windows
+on:
+  push:
+    paths-ignore: ['.github/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuickShareCN-0.1.0-win-x64
+          path: dist/
+          if-no-files-found: error
