@@ -6,6 +6,12 @@ Windows 11 x64 临时文件分享工具。使用 C++20、Win32 和系统 GDI+，
 
 [下载预发行版](https://github.com/duanap/QuickShareCN/releases) · [中文更新日志](CHANGELOG.md) · [实机检查](docs/testing.md) · [反馈问题](https://github.com/duanap/QuickShareCN/issues/new/choose)
 
+## 软件截图
+
+<img src="docs/screenshots/quicksharecn-win11.png" alt="QuickShareCN 深色模式的主窗口，显示拖放区域及分享设置" width="560">
+
+Windows 11 实机截图（v0.2.0-rc.1）。
+
 ## 开始使用
 
 1. 下载以 win-x64.zip 结尾的便携包并完整解压。将 QuickShareCN.exe 与 storageto.exe 放在同一目录，打开前者。
