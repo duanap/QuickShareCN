@@ -488,7 +488,7 @@ Confirming 9 files...
             partial.replace(partial.find("9/9"),3,"8/9");
             partial.replace(partial.find("Confirming 9"),12,"Confirming 8");
             partial.pop_back();
-            partial+=R"(,"failed":[{"filename":"C:\\synthetic\\image 04.png","reason":"rejected (HTTP 403)"}]})";
+            partial+=R"fixture(,"failed":[{"filename":"C:\\synthetic\\image 04.png","reason":"rejected (HTTP 403)"}]})fixture";
             auto some=uploadResult(partial,"",1,meterFor(partial));
             if(!some.link.empty()||some.detail.find(L"image 04.png")==some.detail.npos||some.detail.find(L"synthetic")!=some.detail.npos)return 27;
             auto mislabeled=uploadResult(ok,"",0,meterFor("Confirming 8 files..."));
