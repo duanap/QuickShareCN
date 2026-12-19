@@ -150,7 +150,7 @@ void upload(int days,int cap){
     auto result=new Result;
     try{
         winrt::init_apartment();
-        if(!InternetGetConnectedState(nullptr,0))throw L"网络连接不可用，请联网后再试。";
+        DWORD connection=0;
         auto exe=cliPath();
         Handle lock;
         lock.h=CreateFileW(exe.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
@@ -202,6 +202,8 @@ void upload(int days,int cap){
         }
         WaitForSingleObject(proc.h,INFINITE);
         DWORD code=1;GetExitCodeProcess(proc.h,&code);
+        if(code&&!InternetGetConnectedState(&connection,0))
+            throw L"网络连接已中断，远端状态未知。请检查连接。";
         result->link=parse(out,files.size()>1,code);
     }catch(const wchar_t* msg){result->message=msg;}
     catch(...){result->message=L"未能确认上传结果，请勿盲目重传。";}
@@ -220,7 +222,7 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
         int corner=2;DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
         theme();resize(GetDpiForWindow(h));DragAcceptFiles(h,TRUE);
         int n=0;auto args=CommandLineToArgvW(GetCommandLineW(),&n);
-        if(args&&n>1)add(vector<wstring>(args+1,args+n));
+        if(args&&n>1&&wstring(args[1])!=L"--self-test")add(vector<wstring>(args+1,args+n));
         LocalFree(args);return TRUE;
     }
     case WM_DPICHANGED:resize(HIWORD(w),(RECT*)l);return TRUE;
@@ -270,7 +272,10 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
             while(i<n&&targets[i].id!=focusId)i++;
             focusId=targets[(i+n+(GetKeyState(VK_SHIFT)<0?-1:1))%n].id;refresh();return TRUE;
         }
-        if(w==VK_SPACE||w==VK_RETURN){if(focusId)act(focusId);return TRUE;}
+        if(w==VK_SPACE||w==VK_RETURN){
+            for(auto a:targets)if(a.id==focusId){act(focusId);break;}
+            return TRUE;
+        }
         if(w==VK_ESCAPE){SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
         break;
     case Progress:pct=int(w);refresh();return TRUE;
@@ -308,19 +313,27 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
             try{parse(bad,false,0);return 2;}catch(...){}
         }
         try{parse(one,false,1);return 3;}catch(...){}
-        HDC dc=GetDC(nullptr);
+        HWND testWindow=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,dialog);
+        if(!testWindow||!SendMessageW(testWindow,WM_GETICON,ICON_BIG,0))return 13;
+        RECT bounds{};
+        GetClientRect(testWindow,&bounds);
+        if(bounds.right!=ui::px(ui::W)||bounds.bottom!=ui::px(ui::H))return 14;
+        HDC dc=GetDC(testWindow);
         if(!dc)return 6;
         for(bool night:{false,true})for(float factor:{1.f,1.5f,2.f}){
             ui::scale=factor;dark=night;busy=false;files.clear();update();
             ui::render(dc);if(ui::hit(ui::px(250),ui::px(150))!=6)return 7;
             files={cliPath(),L"中文 空格.pdf"};update();ui::render(dc);
             if(ui::hit(ui::px(340),ui::px(460))!=10)return 8;
+            ui::act(101);
+            if(files.size()!=1)return 15;
             busy=true;pct=65;ui::render(dc);
             if(ui::hit(ui::px(396),ui::px(460))!=11)return 9;
             busy=false;linkText=L"https://storage.to/c/test";ui::render(dc);
             if(ui::hit(ui::px(396),ui::px(460))!=13)return 10;
         }
-        ReleaseDC(nullptr,dc);
+        ReleaseDC(testWindow,dc);
+        DestroyWindow(testWindow);
         return 0;
     }
     HWND h=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,dialog);

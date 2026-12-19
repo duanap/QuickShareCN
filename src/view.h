@@ -16,7 +16,8 @@ wstring sizeText(ULONGLONG n){
     double value=double(n);int i=0;
     while(value>=1024&&i<4){value/=1024;i++;}
     wchar_t s[48];
-    swprintf_s(s,value==floor(value)?L"%.0f %s":L"%.1f %s",value,L"B\0KB\0MB\0GB\0TB"+(i?3*i-1:0));
+    constexpr const wchar_t* units[]={L"B",L"KB",L"MB",L"GB",L"TB"};
+    swprintf_s(s,value==floor(value)?L"%.0f %s":L"%.1f %s",value,units[i]);
     return s;
 }
 wstring summary(){return to_wstring(files.size())+L" 个文件 · "+sizeText(bytes);}
@@ -110,7 +111,7 @@ struct Canvas{
     void fileRow(int index,int y,bool uploading){
         fs::path path(files[index]);
         SHFILEINFOW info{};
-        if(SHGetFileInfoW(path.extension().c_str(),FILE_ATTRIBUTE_NORMAL,&info,sizeof(info),
+        if(SHGetFileInfoW(path.filename().c_str(),FILE_ATTRIBUTE_NORMAL,&info,sizeof(info),
             SHGFI_ICON|SHGFI_LARGEICON|SHGFI_USEFILEATTRIBUTES)){
             Bitmap image(info.hIcon);g.DrawImage(&image,41,y+16,38,38);DestroyIcon(info.hIcon);
         }
@@ -203,7 +204,7 @@ void render(HDC dc){
     HBITMAP bmp=CreateCompatibleBitmap(dc,px(W),px(H));
     auto old=SelectObject(mem,bmp);
     Canvas(mem).paint();
-    BitBlt(dc,0,0,px(W),px(H),mem,0,0,SRCCOPY);
+    if(IsWindowVisible(dlg))BitBlt(dc,0,0,px(W),px(H),mem,0,0,SRCCOPY);
     SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);
 }
 void resize(UINT dpi,RECT* pos=nullptr){
@@ -237,7 +238,7 @@ void copied(){status(copyLink()?L"✓  链接已复制到剪贴板":L"剪贴板�
 void act(int id){
     if(id==1)ShellExecuteW(dlg,L"open",L"https://github.com/duanap/QuickShareCN",nullptr,nullptr,SW_SHOWNORMAL);
     if(id==2)ShowWindow(dlg,SW_MINIMIZE);
-    if(id==3)SendMessageW(dlg,WM_CLOSE,0,0);
+    if(id==3){SendMessageW(dlg,WM_CLOSE,0,0);return;}
     if(busy){if(id==11){stop=true;refresh();}return;}
     if(id==12||id==13){copied();return;}
     if(id==5||id==14){files.clear();update();return;}
