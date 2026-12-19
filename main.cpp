@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Security.Cryptography.h>
 #include <winrt/Windows.Security.Cryptography.Core.h>
@@ -294,11 +295,21 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
     if(wstring(args)==L"--self-test"){
         string one=R"(progress
 {"is_collection":false,"file_info":{"url":"https://storage.to/test","expires_at":"2026-12-21T00:00:00Z"}})";
+        string group=R"({"is_collection":true,"collection":{"url":"https://storage.to/c/test","expires_at":"2026-12-21T00:00:00Z"}})";
+        if(parse(group,true,0)!=L"https://storage.to/c/test")return 4;
+        try{parse(group.substr(0,group.size()-1)+R"(,"failed":[{}]})",true,0);return 5;}catch(...){}
         if(parse(one,false,0)!=L"https://storage.to/test")return 1;
         for(auto bad:{one+"x",string("{}"),string(R"({"is_collection":true,"failed":[{}]})")}){
             try{parse(bad,false,0);return 2;}catch(...){}
         }
         try{parse(one,false,1);return 3;}catch(...){}
+        INITCOMMONCONTROLSEX testControls{sizeof(testControls),ICC_PROGRESS_CLASS};
+        InitCommonControlsEx(&testControls);
+        HWND window=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,
+            [](HWND,UINT,WPARAM,LPARAM)->INT_PTR{return FALSE;});
+        if(!window)return 6;
+        for(int id=101;id<=111;id++)if(!GetDlgItem(window,id))return 7;
+        DestroyWindow(window);
         return 0;
     }
     INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_PROGRESS_CLASS};
