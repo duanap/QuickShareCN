@@ -2,9 +2,22 @@
 namespace ui {
 using namespace Gdiplus;
 using Ink=DWORD;
-constexpr int W=500,H=500;
+constexpr int MinW=480,MinH=500,DefaultW=560,DefaultH=650;
+int W=DefaultW,H=DefaultH;
 float scale=1;
 int px(int n){return int(n*scale+.5f);}
+constexpr int rowHeight=72,fileTop=110,historyTop=110,historyRowHeight=66;
+int fileBottom(){return H-224;}
+int footer(){return H-60;}
+int optionsTop(){return H-176;}
+int fileRows(){return max(1,(fileBottom()-fileTop-12)/rowHeight);}
+int historyRows(){return max(1,(H-80-historyTop-12)/historyRowHeight);}
+void metrics(){
+    RECT client{};GetClientRect(dlg,&client);
+    W=max(1,int(client.right/scale+.5f));H=max(1,int(client.bottom/scale+.5f));
+    first=clamp(first,0,max(0,int(files.size())-fileRows()));
+    history::offset=clamp(history::offset,0,max(0,int(history::rows.size())-historyRows()));
+}
 struct Target {int id,x,y,w,h;};
 vector<Target> targets;
 int hover=0,focusId=0;
@@ -77,11 +90,12 @@ struct Canvas{
     }
     void header(){
         SolidBrush b(dark?0xff282828:0xffeff3f7);g.FillRectangle(&b,0,0,W,42);
-        plane(18,11,0xff00a4a4);label(L"QuickShareCN",52,0,210,42,17,fg);
+        plane(18,11,0xff00a4a4);label(L"QuickShareCN",52,0,176,42,17,fg);
+        button(20,history::panel?L"返回":L"分享历史",W-249,8,96,26,false,!busy);
         for(int i=1;i<=3;i++){
-            int x=404+(i-2)*48;
-            if(hover==i)box(x,0,48,42,i==3?0xffc42b1c:muted);
-            target(i,x,2,48,38);
+            int x=W-147+(i-1)*47;
+            if(hover==i)box(x,4,46,34,i==3?0xffc42b1c:muted);
+            target(i,x,4,46,34);
         }
         static constexpr BYTE alpha[]={
 #include "../resources/github.inc"
@@ -90,23 +104,24 @@ struct Canvas{
         DWORD pixels[4096];
         for(int i=0;i<4096;i++)pixels[i]=(DWORD(alpha[i])<<24)|(fg&0xffffff);
         Bitmap mark(64,64,256,PixelFormat32bppARGB,(BYTE*)pixels);
-        g.DrawImage(&mark,369,10,22,22);
-        line(405,12,405,30,dim,1);line(422,21,434,21,fg);
+        g.DrawImage(&mark,W-135,10,22,22);
+        line(W-100,12,W-100,30,dim,1);line(W-83,21,W-71,21,fg);
         Ink x=hover==3?0xffffffff:fg;
-        line(470,15,482,27,x);line(482,15,470,27,x);
+        line(W-36,15,W-24,27,x);line(W-24,15,W-36,27,x);
     }
     void settings(){
+        int col=(W-64)/2,top=optionsTop();
         for(int i=0;i<2;i++){
-            int x=21+240*i;
-            label(i?L"下载次数":L"有效期",x,288,216,32,16,fg);
-            box(x,324,216,36,busy?muted:field,hover==7+i&&!busy?accent:edge);
+            int x=21+(col+22)*i;
+            label(i?L"下载次数":L"有效期",x,top-35,col,32,16,fg);
+            box(x,top,col,36,busy?muted:field,hover==7+i&&!busy?accent:edge);
             Ink c=busy?dim:fg;
-            label(i?cap():expiry(),x+14,324,160,36,16,c);
-            line(x+187,340,x+192,345,c);line(x+192,345,x+197,340,c);
-            if(!busy)target(7+i,x,324,216,36);
+            label(i?cap():expiry(),x+14,top,col-56,36,16,c);
+            line(x+col-29,top+16,x+col-24,top+21,c);line(x+col-24,top+21,x+col-19,top+16,c);
+            if(!busy)target(7+i,x,top,col,36);
         }
         label(note.empty()?(busy?L"ⓘ  上传完成后将自动复制链接。":L"ⓘ  上传至 storage.to，持有链接的人可下载。"):note,
-              21,374,460,36,14,note.empty()?dim:dark?0xffffb59a:0xffab341a);
+              21,top+42,W-42,32,14,note.empty()?dim:dark?0xffffb59a:0xffab341a);
     }
     void fileRow(int index,int y,bool uploading){
         fs::path path(files[index]);
@@ -115,113 +130,177 @@ struct Canvas{
             SHGFI_ICON|SHGFI_LARGEICON|SHGFI_USEFILEATTRIBUTES)){
             Bitmap image(info.hIcon);g.DrawImage(&image,41,y+16,38,38);DestroyIcon(info.hIcon);
         }
-        label(path.filename().wstring(),95,y+5,uploading?244:310,31,17,fg,true);
+        label(path.filename().wstring(),95,y+5,W-(uploading?243:165),31,17,fg,true);
         error_code ec;auto len=fs::file_size(path,ec);
         wstring size=ec?L"不可用":sizeText(len);
-        label((uploading?L"":size+L"   |   ")+path.parent_path().wstring(),95,y+35,321,26,14,dim);
-        if(uploading)label(size,344,y,115,68,15,dim,false,2);
+        label((uploading?L"":size+L"   |   ")+path.parent_path().wstring(),95,y+35,W-161,26,14,dim);
+        if(uploading)label(size,W-156,y,115,68,15,dim,false,2);
         else{
-            target(100+index,431,y+14,36,38);
-            label(L"×",431,y+14,36,38,22,hover==100+index?accent:dim,false,1);
+            target(100+index,W-69,y+14,36,38);
+            label(L"×",W-69,y+14,36,38,22,hover==100+index?accent:dim,false,1);
         }
+    }
+    void scrollbar(int y,int h,int begin,int count,int visible){
+        if(count<=visible)return;
+        int thumb=min(h,max(24,h*visible/count));
+        box(W-28,y+(h-thumb)*begin/(count-visible),3,thumb,dim,0,1);
     }
     void pending(){
         bool empty=files.empty();
-        label(empty?L"添加文件":L"待分享文件 ("+to_wstring(files.size())+L")",21,58,235,42,21,fg,true);
-        button(4,empty?L"＋ 选择文件":L"＋ 添加文件",empty?350:263,62,128,32);
+        int h=fileBottom()-fileTop;
+        label(empty?L"添加文件":L"待分享文件 ("+to_wstring(files.size())+L")",21,58,W-261,42,21,fg,true);
+        button(4,empty?L"＋ 选择文件":L"＋ 添加文件",W-(empty?150:237),62,128,32);
         if(empty){
-            box(21,110,458,158,dark?0xff1d2928:0xffeffafa,accent,10,true);
-            target(6,21,110,458,158);
-            line(250,134,250,157,accent,3);line(239,145,250,134,accent,3);line(261,145,250,134,accent,3);
-            line(228,156,228,168,accent,3);line(228,168,272,168,accent,3);line(272,168,272,156,accent,3);
-            label(L"拖放文件到这里",21,177,458,35,21,accent,true,1);
-            label(L"或点击选择文件，支持多选",21,214,458,30,16,dim,false,1);
+            int cx=W/2,y=fileTop+(h-130)/2;
+            box(21,fileTop,W-42,h,dark?0xff1d2928:0xffeffafa,accent,10,true);
+            target(6,21,fileTop,W-42,h);
+            line(cx,y+15,cx,y+38,accent,3);line(cx-11,y+26,cx,y+15,accent,3);line(cx+11,y+26,cx,y+15,accent,3);
+            line(cx-22,y+37,cx-22,y+49,accent,3);line(cx-22,y+49,cx+22,y+49,accent,3);line(cx+22,y+49,cx+22,y+37,accent,3);
+            label(L"拖放文件到这里",21,y+58,W-42,35,21,accent,true,1);
+            label(L"或点击选择文件，支持多选",21,y+95,W-42,30,16,dim,false,1);
         }else{
-            button(5,L"清空",401,62,77,32);
-            box(21,110,458,158,bg,edge,9);
-            fileRow(first,115,false);
-            if(first+1<int(files.size())){line(33,189,465,189,edge,1);fileRow(first+1,194,false);}
-            if(files.size()>2){
-                box(473,116+int(108ull*first/(files.size()-2)),3,36,dim,0,1);
-                label(L"滚轮或 ↑ ↓ 查看更多",21,268,458,20,12,dim,false,2);
+            button(5,L"清空",W-99,62,77,32);
+            box(21,fileTop,W-42,h,bg,edge,9);
+            int count=int(files.size()),visible=fileRows();
+            for(int j=0;j<visible&&first+j<count;++j){
+                int y=fileTop+6+j*rowHeight;
+                if(j)line(33,y-2,W-35,y-2,edge,1);
+                fileRow(first+j,y,false);
             }
+            scrollbar(fileTop+6,h-12,first,count,visible);
+            if(count>visible)label(L"滚轮或 ↑ ↓ 查看更多",21,fileBottom()+2,W-42,18,12,dim,false,2);
         }
         settings();
-        label(empty?L"未选择文件":summary(),21,440,290,41,16,dim);
-        button(10,L"开始分享",323,440,156,41,true,!empty);
+        label(empty?L"未选择文件":summary(),21,footer(),W-213,41,16,dim);
+        button(10,L"开始分享",W-177,footer(),156,41,true,!empty);
     }
     void uploading(){
-        label(L"正在上传",21,58,300,42,21,fg,true);
-        label(to_wstring(pct)+L"%",348,58,130,42,23,accent,true,2);
-        box(21,110,458,151,bg,edge,9);
+        label(L"正在上传",21,58,W-225,42,21,fg,true);
+        label(to_wstring(pct)+L"%",W-152,58,130,42,23,accent,true,2);
+        box(21,110,W-42,151,bg,edge,9);
         bool one=files.size()==1;
         if(one)fileRow(0,120,true);
-        else label(summary(),37,124,415,55,18,fg,true);
-        box(37,198,426,8,muted,0,4);
-        if(pct)box(37,198,max(8,426*pct/100),8,accent,0,4);
-        label(one?sizeText(bytes*pct/100)+L" / "+sizeText(bytes):L"按已上传文件数计算",37,213,267,32,14,dim);
+        else label(summary(),37,124,W-76,55,18,fg,true);
+        int bar=W-74;
+        box(37,198,bar,8,muted,0,4);
+        if(pct)box(37,198,max(8,bar*pct/100),8,accent,0,4);
+        label(one?sizeText(bytes*pct/100)+L" / "+sizeText(bytes):L"按已上传文件数计算",37,213,W-220,32,14,dim);
         if(one&&pct&&pct<100){
             double seconds=max(.001,(GetTickCount64()-started)/1000.);
-            label(L"约 "+sizeText(ULONGLONG(bytes*pct/100./seconds))+L"/s",300,213,160,32,14,dim,false,2);
+            label(L"约 "+sizeText(ULONGLONG(bytes*pct/100./seconds))+L"/s",W-200,213,160,32,14,dim,false,2);
         }
         settings();
-        label(stop?L"正在停止…":pct==100?L"正在确认分享链接…":L"正在上传 "+to_wstring(files.size())+L" 个文件",21,440,292,41,16,dim);
-        button(11,L"取消上传",368,440,111,41,false,!stop);
+        label(stop?L"正在停止…":pct==100?L"正在确认分享链接…":L"正在上传 "+to_wstring(files.size())+L" 个文件",21,footer(),W-187,41,16,dim);
+        button(11,L"取消上传",W-132,footer(),111,41,false,!stop);
     }
     void success(){
         box(21,65,29,29,accent,0,14);
         line(28,79,34,85,on,2.5);line(34,85,44,74,on,2.5);
-        label(L"分享成功",61,58,300,42,23,fg,true);
-        label(summary(),21,122,285,37,19,fg,true);
-        label(L"有效期",21,177,95,34,16,dim);
-        label(expiry(),124,177,150,34,16,fg);
-        label(L"下载次数",21,226,95,34,16,dim);
-        label(cap(),124,226,150,34,16,fg);
-        box(314,115,165,165,0xffffffff,edge,9);
+        label(L"分享成功",61,58,W-130,42,23,fg,true);
+        label(summary(),21,122,W-213,37,19,fg,true);
+        label(L"有效期",21,177,95,34,16,dim);label(expiry(),124,177,130,34,16,fg);
+        label(L"下载次数",21,226,95,34,16,dim);label(cap(),124,226,130,34,16,fg);
+        box(W-186,115,165,165,0xffffffff,edge,9);
         using QR=qrcodegen::QrCode;
         auto qr=QR::encodeText(winrt::to_string(winrt::hstring(linkText)).c_str(),QR::Ecc::MEDIUM);
-        int n=qr.getSize(),unit=px(161)/(n+8);
+        int n=qr.getSize(),unit=max(1,px(161)/(n+8));
         auto saved=g.Save();g.ResetTransform();g.SetSmoothingMode(SmoothingModeNone);
         SolidBrush ink(0xff000000);
         for(int y=0;y<n;y++)for(int x=0;x<n;x++)if(qr.getModule(x,y))
-            g.FillRectangle(&ink,px(397)-unit*n/2+x*unit,px(198)-unit*n/2+y*unit,unit,unit);
+            g.FillRectangle(&ink,px(W-103)-unit*n/2+x*unit,px(198)-unit*n/2+y*unit,unit,unit);
         g.Restore(saved);
-        label(L"分享链接",21,289,320,32,16,fg);
-        box(21,324,458,38,field,hover==12?accent:edge);
-        label(linkText,34,324,396,38,16,fg);copySymbol(448,335,dim);
-        target(12,21,324,458,38);
-        label(note,21,369,458,34,15,accent);
-        button(14,L"继续分享",21,440,111,41);
-        button(13,L"复制链接",323,440,156,41,true);
+        int top=max(324,H-215);
+        label(L"分享链接",21,top-35,W-42,32,16,fg);
+        box(21,top,W-42,38,field,hover==12?accent:edge);
+        label(linkText,34,top,W-104,38,16,fg);copySymbol(W-52,top+11,dim);
+        target(12,21,top,W-42,38);
+        label(note,21,top+44,W-42,34,15,accent);
+        button(14,L"继续分享",21,footer(),111,41);
+        button(13,L"复制链接",W-177,footer(),156,41,true);
+    }
+    void past(){
+        label(L"分享历史",21,58,W-205,42,21,fg,true);
+        button(21,L"清空历史",W-123,62,102,32,false,!history::rows.empty()||!history::notice.empty());
+        int h=H-80-historyTop;
+        box(21,historyTop,W-42,h,bg,edge,9);
+        int count=int(history::rows.size()),visible=historyRows(),offset=history::offset;
+        if(!count)label(L"没有可用的分享链接。",32,historyTop+(h-40)/2,W-64,40,17,dim,false,1);
+        for(int j=0;j<visible&&j+offset<count;++j){
+            int i=j+offset,y=historyTop+6+j*historyRowHeight;
+            const auto& row=history::rows[i];
+            bool ready=history::active(row,history::now());
+            if(j)line(33,y-2,W-35,y-2,edge,1);
+            label(row.link,38,y+1,W-219,32,15,ready?fg:dim);
+            auto date=expiryTime(row.expires);
+            auto state=ready&&date?L"到期 "+history::dateLabel(*date):L"已过期";
+            label(history::dateLabel(row.added)+L" · "+to_wstring(row.count)+L" 项 · "+state,
+                38,y+32,W-219,26,12,dim);
+            button(-200-i,L"复制",W-166,y+14,60,34,false,ready);
+            button(-400-i,L"打开",W-99,y+14,60,34,false,ready);
+        }
+        scrollbar(historyTop+6,h-12,offset,count,visible);
+        label(history::notice.empty()?L"仅保存在本机；过期链接会自动移除。":history::notice,
+            21,H-62,W-42,42,14,dim);
     }
     void paint(){
         targets.clear();g.Clear(bg);header();
-        if(busy)uploading();else if(linkText.empty())pending();else success();
+        if(history::panel)past();else if(busy)uploading();else if(linkText.empty())pending();else success();
     }
 };
 void render(HDC dc){
+    int w=px(W),h=px(H);
     HDC mem=CreateCompatibleDC(dc);
-    HBITMAP bmp=CreateCompatibleBitmap(dc,px(W),px(H));
+    HBITMAP bmp=mem?CreateCompatibleBitmap(dc,w,h):nullptr;
+    if(!bmp){if(mem)DeleteDC(mem);Canvas(dc).paint();return;}
     auto old=SelectObject(mem,bmp);
-    Canvas(mem).paint();
-    if(IsWindowVisible(dlg))BitBlt(dc,0,0,px(W),px(H),mem,0,0,SRCCOPY);
+    Canvas(mem).paint();BitBlt(dc,0,0,w,h,mem,0,0,SRCCOPY);
     SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);
 }
-void resize(UINT dpi,RECT* pos=nullptr){
-    scale=dpi/96.f;
-    RECT work{};
+RECT workArea(HMONITOR mon){
     MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromWindow(dlg,MONITOR_DEFAULTTONEAREST),&mi);
-    work=mi.rcWork;
-    scale=min(scale,min((work.right-work.left)/float(W),(work.bottom-work.top)/float(H)));
-    SetWindowPos(dlg,nullptr,pos?pos->left:(work.left+work.right-px(W))/2,pos?pos->top:(work.top+work.bottom-px(H))/2,
-        px(W),px(H),SWP_NOZORDER|SWP_NOACTIVATE);
-    refresh();
+    if(GetMonitorInfoW(mon,&mi))return mi.rcWork;
+    return {0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};
+}
+float scaleFor(UINT dpi,RECT work){
+    return min((dpi?dpi:96)/96.f,min((work.right-work.left)/float(MinW),(work.bottom-work.top)/float(MinH)));
+}
+void resize(UINT dpi,RECT* pos=nullptr){
+    auto mon=pos?MonitorFromRect(pos,MONITOR_DEFAULTTONEAREST):MonitorFromWindow(dlg,MONITOR_DEFAULTTONEAREST);
+    RECT work=workArea(mon);
+    scale=scaleFor(dpi,work);
+    int w=clamp(pos?int(pos->right-pos->left):px(DefaultW),px(MinW),int(work.right-work.left));
+    int h=clamp(pos?int(pos->bottom-pos->top):px(DefaultH),px(MinH),int(work.bottom-work.top));
+    int x=pos?clamp(int(pos->left),int(work.left),int(work.right)-w):(work.left+work.right-w)/2;
+    int y=pos?clamp(int(pos->top),int(work.top),int(work.bottom)-h):(work.top+work.bottom-h)/2;
+    SetWindowPos(dlg,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+    metrics();refresh();
+}
+void limits(HWND hwnd,MINMAXINFO& info){
+    auto work=workArea(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST));
+    auto f=scaleFor(GetDpiForWindow(hwnd),work);
+    info.ptMinTrackSize={LONG(MinW*f+.5f),LONG(MinH*f+.5f)};
+}
+int resizeHit(HWND hwnd,int x,int y){
+    RECT r{};GetWindowRect(hwnd,&r);int e=px(6);
+    bool left=x<r.left+e,right=x>=r.right-e,top=y<r.top+e,bottom=y>=r.bottom-e;
+    if(top)return left?HTTOPLEFT:right?HTTOPRIGHT:HTTOP;
+    if(bottom)return left?HTBOTTOMLEFT:right?HTBOTTOMRIGHT:HTBOTTOM;
+    if(left)return HTLEFT;if(right)return HTRIGHT;
+    return HTCLIENT;
 }
 void scroll(int d){
-    if(!busy&&linkText.empty()&&files.size()>2){
-        first=clamp(first+d,0,int(files.size())-2);focusId=0;refresh();
+    if(history::panel){
+        history::offset=clamp(history::offset+d,0,max(0,int(history::rows.size())-historyRows()));
+    }else if(!busy&&linkText.empty()){
+        first=clamp(first+d,0,max(0,int(files.size())-fileRows()));
     }
+    focusId=0;refresh();
+}
+void toggleHistory(){
+    if(busy)return;
+    history::panel=!history::panel;focusId=0;hover=0;targets.clear();
+    if(history::panel)history::load();
+    refresh();
 }
 void menu(bool count){
     HMENU popup=CreatePopupMenu();
@@ -229,16 +308,33 @@ void menu(bool count){
         wstring val=count?(i?to_wstring(caps[i])+L" 次":L"不限"):to_wstring(i+1)+L" 天";
         AppendMenuW(popup,MF_STRING|((count?limit:days-1)==i?MF_CHECKED:0),i+1,val.c_str());
     }
-    POINT pt{px(count?261:21),px(360)};ClientToScreen(dlg,&pt);
+    POINT pt{px(count?21+(W-64)/2+22:21),px(optionsTop()+36)};ClientToScreen(dlg,&pt);
     int choice=TrackPopupMenu(popup,TPM_RETURNCMD,pt.x,pt.y,0,dlg,nullptr);
     if(choice){if(count)limit=choice-1;else days=choice;}
     DestroyMenu(popup);refresh();
 }
-void copied(){status(copyLink()?L"✓  链接已复制到剪贴板":L"剪贴板忙，请再次点击复制链接。");}
+void copied(){status(copyLink(linkText)?L"✓  链接已复制到剪贴板":L"剪贴板忙，请再次点击复制链接。");}
 void act(int id){
     if(id==1)ShellExecuteW(dlg,L"open",L"https://github.com/duanap/QuickShareCN",nullptr,nullptr,SW_SHOWNORMAL);
     if(id==2)ShowWindow(dlg,SW_MINIMIZE);
     if(id==3){SendMessageW(dlg,WM_CLOSE,0,0);return;}
+    if(id==20){toggleHistory();return;}
+    if(history::panel){
+        if(id==21)history::clear();
+        if(id<=-200){
+            bool open=id<=-400;
+            int index=(open?-400:-200)-id;
+            if(index>=0&&index<int(history::rows.size())){
+                const auto& row=history::rows[index];
+                if(!history::active(row,history::now())){history::load();history::notice=L"此链接已过期。";}
+                else if(open){
+                    auto result=ShellExecuteW(dlg,L"open",row.link.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+                    if(reinterpret_cast<INT_PTR>(result)<=32)history::notice=L"无法打开链接。";
+                }else history::notice=copyLink(row.link)?L"✓  已复制链接。":L"剪贴板忙，请再试一次。";
+            }
+        }
+        focusId=0;refresh();return;
+    }
     if(busy){if(id==11){stop=true;refresh();}return;}
     if(id==12||id==13){copied();return;}
     if(id==5||id==14){files.clear();update();return;}

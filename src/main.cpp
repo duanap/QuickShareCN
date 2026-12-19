@@ -1,5 +1,7 @@
 #include <memory>
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
@@ -23,6 +25,9 @@
 #include <windowsx.h>
 #include "../imports/qr/qrcodegen.hpp"
 #include <chrono>
+#include <cmath>
+#include <cwctype>
+#include <iterator>
 
 namespace fs=std::filesystem;
 using namespace std;
@@ -37,7 +42,7 @@ atomic_bool stop;
 thread worker;
 ULONGLONG started,bytes;
 bool busy;
-struct Result {wstring link,message;};
+struct Result {wstring link,message,expires;};
 struct Handle {
     HANDLE h=nullptr;
     ~Handle(){reset();}
@@ -49,6 +54,7 @@ void check(bool ok,const wchar_t* msg){if(!ok)throw msg;}
 int pct=0,days=1,limit=0,first=0;
 bool dark=false;
 wstring note;
+#include "history.h"
 void refresh(){InvalidateRect(dlg,nullptr,FALSE);}
 void status(const wstring& s){note=s;refresh();}
 void update(){
@@ -60,29 +66,41 @@ void update(){
     }
     refresh();
 }
-void validate(const wstring& f){
-    check(allowed(f),L"文件类型不支持，或路径含方括号。请检查文件后再添加。");
+wstring rejection(const wstring& f){
+    if(auto ext=blockedExtension(f);!ext.empty())return L"storage.to 不支持 "+ext+L" 文件";
+    if(!safePath(f))return L"路径含上传工具不支持的字符";
     auto a=GetFileAttributesW(f.c_str());
-    check(a!=INVALID_FILE_ATTRIBUTES&&!(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),L"只能分享可读取的普通文件，不支持目录或链接。");
+    if(a==INVALID_FILE_ATTRIBUTES||(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+        return L"不是可读的普通文件，不支持目录或链接";
     error_code ec;
     auto size=fs::file_size(f,ec);
-    check(!ec&&size&&size<=25000000000ULL,L"文件不可读、为空或超过 25 GB。");
+    if(ec||!size||size>25000000000ULL)return L"文件不可读、为空或超过 25 GB";
+    return {};
 }
 void add(vector<wstring> input){
-    try{
-        auto next=files;
-        size_t len=200;
-        for(auto& p:input){
-            auto f=fs::absolute(p).lexically_normal().wstring();
-            validate(f);
-            if(find(next.begin(),next.end(),f)==next.end())next.push_back(f);
-        }
-        for(auto& f:next)len+=f.size()+3;
-        check(len<32000,L"文件路径总长度过长，请分批分享。");
-        files.swap(next);
-        update();
-    }catch(const wchar_t* m){MessageBoxW(dlg,m,L"本批未添加",MB_ICONWARNING);}
-    catch(...){status(L"无法读取文件路径。");}
+    auto next=files;
+    size_t length=200,rejected=0;
+    for(auto& f:next)length+=f.size()+3;
+    wstring details;
+    for(auto& p:input){
+        wstring problem,f;
+        try{
+            f=fs::absolute(p).lexically_normal().wstring();
+            if(find(next.begin(),next.end(),f)!=next.end())continue;
+            problem=rejection(f);
+            if(problem.empty()&&length+f.size()+3>=32000)problem=L"选择文件的路径总长度已达上限";
+        }catch(...){problem=L"无法读取文件路径";}
+        if(problem.empty()){length+=f.size()+3;next.push_back(move(f));}
+        else if(++rejected<=6){details+=L"\n"+fs::path(p).filename().wstring()+L"： "+problem;}
+    }
+    size_t added=next.size()-files.size();
+    if(added){files.swap(next);update();}
+    if(rejected){
+        if(rejected>6)details+=L"\n另有 "+to_wstring(rejected-6)+L" 个文件未添加。";
+        status(added||!files.empty()?L"已跳过 "+to_wstring(rejected)+L" 个文件；其余可继续分享。":L"没有可分享的文件。");
+        auto summary=L"已添加 "+to_wstring(added)+L" 项，跳过 "+to_wstring(rejected)+L" 项。";
+        MessageBoxW(dlg,(summary+details).c_str(),L"文件类型或路径提示",MB_ICONWARNING);
+    }
 }
 void pick(){
     winrt::com_ptr<IFileOpenDialog> d;
@@ -102,14 +120,14 @@ void pick(){
     }
     add(paths);
 }
-bool copyLink(){
-    if(linkText.empty()||!OpenClipboard(dlg))return false;
-    auto size=(linkText.size()+1)*sizeof(wchar_t);
+bool copyLink(const wstring& value){
+    if(value.empty()||!OpenClipboard(dlg))return false;
+    auto size=(value.size()+1)*sizeof(wchar_t);
     auto mem=GlobalAlloc(GMEM_MOVEABLE,size);
     bool ok=false;
     if(mem){
         if(auto p=GlobalLock(mem)){
-            memcpy(p,linkText.c_str(),size);
+            memcpy(p,value.c_str(),size);
             GlobalUnlock(mem);
             ok=EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,mem);
         }
@@ -130,7 +148,7 @@ void notify(const wchar_t* msg){
     Shell_NotifyIconW(NIM_ADD,&icon);
     SetTimer(dlg,1,15000,nullptr);
 }
-wstring parse(const string& output,bool group,DWORD code){
+wstring parse(const string& output,bool group,DWORD code,wstring* expiry=nullptr){
     check(!code,L"上传失败，请检查网络或额度。部分文件可能已上传。");
     auto pos=output.rfind("\n{");
     auto json=JsonObject::Parse(winrt::to_hstring(output.substr(pos==string::npos?0:pos+1)));
@@ -138,7 +156,9 @@ wstring parse(const string& output,bool group,DWORD code){
         (!json.HasKey(L"failed")||!json.GetNamedArray(L"failed").Size()),L"返回类型不符或有文件失败，未复制链接。");
     auto row=json.GetNamedObject(group?L"collection":L"file_info");
     wstring url(row.GetNamedString(L"url"));
-    check(validLink(url,group)&&!row.GetNamedString(L"expires_at").empty(),L"返回地址或到期信息异常。");
+    wstring expires(row.GetNamedString(L"expires_at"));
+    check(validLink(url,group)&&!expires.empty(),L"返回地址或到期信息异常。");
+    if(expiry)*expiry=move(expires);
     return url;
 }
 wstring cliPath(){
@@ -164,25 +184,37 @@ void upload(int days,int cap){
         wstring cmd=L"\"storageto.exe\" upload --json --no-token --expire "+to_wstring(days)+L"d";
         if(cap)cmd+=L" --max-downloads "+to_wstring(cap);
         cmd+=L" --";
-        for(auto& f:files){validate(f);cmd+=L" \""+f+L"\"";}
+        for(auto& f:files){
+            auto why=rejection(f);
+            if(!why.empty()){result->message=fs::path(f).filename().wstring()+L"： "+why;PostMessageW(dlg,Finish,0,(LPARAM)result);return;}
+            cmd+=L" \""+f+L"\"";
+        }
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
-        Handle rd,wr,nul,proc,th;
+        Handle rd,wr,errRead,errWrite,nul,proc,th;
         check(CreatePipe(&rd.h,&wr.h,&sa,0)&&SetHandleInformation(rd.h,HANDLE_FLAG_INHERIT,0),L"无法创建输出管道。");
+        check(CreatePipe(&errRead.h,&errWrite.h,&sa,0)&&SetHandleInformation(errRead.h,HANDLE_FLAG_INHERIT,0),L"无法创建上传错误管道。");
         nul.h=CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
         STARTUPINFOW si{sizeof(si)};
         si.dwFlags=STARTF_USESTDHANDLES;
-        si.hStdOutput=wr.h;si.hStdError=si.hStdInput=nul.h;
+        si.hStdOutput=wr.h;si.hStdError=errWrite.h;si.hStdInput=nul.h;
         PROCESS_INFORMATION pi{};
         check(!stop,L"已取消。");
         check(CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi),L"无法启动 CLI。");
-        proc.h=pi.hProcess;th.h=pi.hThread;wr.reset();
-        string out,line;
+        proc.h=pi.hProcess;th.h=pi.hThread;wr.reset();errWrite.reset();
+        string out,line,errors;
         int last=-1;
         for(;;){
             if(stop){
                 TerminateProcess(proc.h,1);
                 WaitForSingleObject(proc.h,INFINITE);
                 throw L"已停止本地上传。远端可能保留部分数据。";
+            }
+            DWORD errAvail=0;
+            char errBuf[4096];
+            if(PeekNamedPipe(errRead.h,nullptr,0,nullptr,&errAvail,nullptr)&&errAvail&&
+                ReadFile(errRead.h,errBuf,min<DWORD>(errAvail,sizeof(errBuf)),&got,nullptr)){
+                errors.append(errBuf,got);
+                if(errors.size()>65536)errors.erase(0,32768);
             }
             DWORD avail=0;
             if(!PeekNamedPipe(rd.h,nullptr,0,nullptr,&avail,nullptr))break;
@@ -202,9 +234,15 @@ void upload(int days,int cap){
         }
         WaitForSingleObject(proc.h,INFINITE);
         DWORD code=1;GetExitCodeProcess(proc.h,&code);
+        for(DWORD pending=0;PeekNamedPipe(errRead.h,nullptr,0,nullptr,&pending,nullptr)&&pending;){
+            char buf[4096];if(!ReadFile(errRead.h,buf,min<DWORD>(pending,sizeof(buf)),&got,nullptr)||!got)break;
+            errors.append(buf,got); if(errors.size()>65536)errors.erase(0,32768);
+        }
+        if(code&&(serverRejectsType(errors)||serverRejectsType(out)))
+            throw L"storage.to 拒绝了不支持的文件类型。请移除该文件再试。";
         if(code&&!InternetGetConnectedState(&connection,0))
             throw L"网络连接已中断，远端状态未知。请检查连接。";
-        result->link=parse(out,files.size()>1,code);
+        result->link=parse(out,files.size()>1,code,&result->expires);
     }catch(const wchar_t* msg){result->message=msg;}
     catch(...){result->message=L"未能确认上传结果，请勿盲目重传。";}
     PostMessageW(dlg,Finish,0,(LPARAM)result);
@@ -226,6 +264,12 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
         LocalFree(args);return TRUE;
     }
     case WM_DPICHANGED:resize(HIWORD(w),(RECT*)l);return TRUE;
+    case WM_SIZE:if(w!=SIZE_MINIMIZED){hover=0;focusId=0;targets.clear();metrics();refresh();}return TRUE;
+    case WM_NCCALCSIZE:SetWindowLongPtrW(h,DWLP_MSGRESULT,0);return TRUE;
+    case WM_GETMINMAXINFO:limits(h,*reinterpret_cast<MINMAXINFO*>(l));return TRUE;
+    case WM_NCHITTEST:
+        SetWindowLongPtrW(h,DWLP_MSGRESULT,resizeHit(h,GET_X_LPARAM(l),GET_Y_LPARAM(l)));
+        return TRUE;
     case WM_SETTINGCHANGE:case WM_THEMECHANGED:theme();return TRUE;
     case WM_ERASEBKGND:return TRUE;
     case WM_PAINT:{
@@ -260,23 +304,25 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
             if(DragQueryFileW(drop,i,path,32768))paths.emplace_back(path);
         }
         DragFinish(drop);
-        if(!busy&&linkText.empty())add(paths);
+        if(!busy&&!history::panel&&linkText.empty())add(paths);
         return TRUE;
     }
     case WM_KEYDOWN:
         if(w==VK_UP||w==VK_DOWN){scroll(w==VK_UP?-1:1);return TRUE;}
-        if(w=='O'&&GetKeyState(VK_CONTROL)<0&&!busy&&linkText.empty()){pick();return TRUE;}
-        if(w=='C'&&GetKeyState(VK_CONTROL)<0&&!linkText.empty()){copied();return TRUE;}
+        if(w=='H'&&GetKeyState(VK_CONTROL)<0&&!busy){toggleHistory();return TRUE;}
+        if(w=='O'&&GetKeyState(VK_CONTROL)<0&&!busy&&!history::panel&&linkText.empty()){pick();return TRUE;}
+        if(w=='C'&&GetKeyState(VK_CONTROL)<0&&!history::panel&&!linkText.empty()){copied();return TRUE;}
         if(w==VK_TAB&&!targets.empty()){
             int n=int(targets.size()),i=0;
             while(i<n&&targets[i].id!=focusId)i++;
-            focusId=targets[(i+n+(GetKeyState(VK_SHIFT)<0?-1:1))%n].id;refresh();return TRUE;
+            const bool back=GetKeyState(VK_SHIFT)<0;
+            focusId=targets[i==n?(back?n-1:0):(i+n+(back?-1:1))%n].id;refresh();return TRUE;
         }
         if(w==VK_SPACE||w==VK_RETURN){
             for(auto a:targets)if(a.id==focusId){act(focusId);break;}
             return TRUE;
         }
-        if(w==VK_ESCAPE){SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
+        if(w==VK_ESCAPE){if(history::panel)toggleHistory();else SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
         break;
     case Progress:pct=int(w);refresh();return TRUE;
     case Finish:{
@@ -284,7 +330,11 @@ INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
         unique_ptr<Result> result((Result*)l);
         linkText=result->link;
         if(linkText.empty()){status(result->message);notify(L"上传未完成，请查看窗口。");}
-        else{copied();notify(note.c_str());}
+        else{
+            bool saved=history::record(linkText,result->expires,static_cast<int>(files.size()));
+            copied();notify(note.c_str());
+            if(!saved)status(note+L"；本次未保存历史。");
+        }
         return TRUE;
     }
     case WM_TIMER:KillTimer(h,1);Shell_NotifyIconW(NIM_DELETE,&icon);return TRUE;
@@ -315,22 +365,60 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
         try{parse(one,false,1);return 3;}catch(...){}
         HWND testWindow=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,dialog);
         if(!testWindow||!SendMessageW(testWindow,WM_GETICON,ICON_BIG,0))return 13;
-        RECT bounds{};
-        GetClientRect(testWindow,&bounds);
-        if(bounds.right!=ui::px(ui::W)||bounds.bottom!=ui::px(ui::H))return 14;
+        RECT bounds{};GetClientRect(testWindow,&bounds);
+        if(abs(bounds.right-ui::px(ui::W))>1||abs(bounds.bottom-ui::px(ui::H))>1)return 14;
+        auto targetsFit=[]{
+            for(auto t:ui::targets)
+                if(t.x<0||t.y<0||t.x+t.w>ui::W||t.y+t.h>ui::H)return false;
+            return true;
+        };
         HDC dc=GetDC(testWindow);
         if(!dc)return 6;
-        for(bool night:{false,true})for(float factor:{1.f,1.5f,2.f}){
-            ui::scale=factor;dark=night;busy=false;files.clear();update();
-            ui::render(dc);if(ui::hit(ui::px(250),ui::px(150))!=6)return 7;
-            files={cliPath(),L"中文 空格.pdf"};update();ui::render(dc);
-            if(ui::hit(ui::px(340),ui::px(460))!=10)return 8;
-            ui::act(101);
-            if(files.size()!=1)return 15;
+        for(bool night:{false,true})for(float factor:{1.f,1.5f,2.f})for(bool compact:{false,true}){
+            ui::scale=factor;ui::W=compact?ui::MinW:ui::DefaultW;ui::H=compact?ui::MinH:ui::DefaultH;
+            dark=night;busy=false;history::panel=false;files.clear();update();
+            ui::render(dc);if(ui::hit(ui::px(ui::W/2),ui::px(160))!=6||!targetsFit())return 7;
+            files.assign(8,cliPath());update();ui::render(dc);
+            if(ui::hit(ui::px(ui::W-110),ui::px(ui::footer()+20))!=10||!targetsFit())return 8;
+            int visible=ui::fileRows(),controls=0;
+            for(auto t:ui::targets)if(t.id>=100)++controls;
+            if(visible!=(compact?2:4)||visible!=controls)return 16;
+            ui::scroll(25);
+            if(first!=int(files.size())-visible)return 17;
+            ui::act(100+first);if(files.size()!=7)return 15;
             busy=true;pct=65;ui::render(dc);
-            if(ui::hit(ui::px(396),ui::px(460))!=11)return 9;
+            if(ui::hit(ui::px(ui::W-80),ui::px(ui::footer()+20))!=11||!targetsFit())return 9;
             busy=false;linkText=L"https://storage.to/c/test";ui::render(dc);
-            if(ui::hit(ui::px(396),ui::px(460))!=13)return 10;
+            if(ui::hit(ui::px(ui::W-80),ui::px(ui::footer()+20))!=13||!targetsFit())return 10;
+            history::rows.assign(8,{L"https://storage.to/c/test",L"2034-06-01T05:00:00Z",history::now(),2});
+            history::panel=true;history::offset=0;ui::render(dc);if(!targetsFit())return 18;
+            ui::scroll(25);
+            if(history::offset!=int(history::rows.size())-ui::historyRows())return 19;
+        }
+        {
+            wchar_t tempPath[MAX_PATH]{},tempFile[MAX_PATH]{};
+            if(!GetTempPathW(MAX_PATH,tempPath)||!GetTempFileNameW(tempPath,L"qsh",0,tempFile)||!DeleteFileW(tempFile))return 20;
+            fs::path folder=tempFile;
+            struct CleanHistoryFixture{
+                fs::path path;
+                ~CleanHistoryFixture(){DeleteFileW((path/L"history.bin").c_str());DeleteFileW((path/L"history.lock").c_str());RemoveDirectoryW(path.c_str());}
+            } fixture{folder};
+            try{
+                history::Store test(folder);
+                vector<history::Entry> sample{
+                    {L"https://storage.to/test",L"2034-01-01T00:00:00Z",history::now(),1},
+                    {L"https://storage.to/c/old",L"2025-01-01T00:00:00Z",history::now(),2}
+                };
+                test.write(sample);
+                auto loaded=test.read();if(loaded.size()!=2||loaded[0].link!=sample[0].link)return 21;
+                history::prune(loaded,*expiryTime(L"2026-01-01T00:00:00Z"));
+                if(loaded.size()!=1||loaded[0].count!=1)return 22;
+                ifstream protectedFile(folder/L"history.bin",ios::binary);
+                string encrypted((istreambuf_iterator<char>(protectedFile)),{});
+                if(encrypted.empty()||encrypted.find("https://storage.to/test")!=encrypted.npos)return 23;
+                protectedFile.close();
+                test.write({});if(!test.read().empty())return 24;
+            }catch(...){return 25;}
         }
         ReleaseDC(testWindow,dc);
         DestroyWindow(testWindow);

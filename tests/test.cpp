@@ -13,5 +13,19 @@ int main(){
  assert(!validLink(L"https://storage.to/c/test?token=1",true));
  assert(percent("  1 MB / 10 MB (107.0%)")==-1);
  assert(percent(" Uploaded 0/0 files")==-1);
+
+ assert(blockedExtension(L"C:\\folder.apk\abc") .empty());
+ assert(blockedExtension(L"C:\\folder\\abc.Exe") == L".exe");
+ assert(blockedExtension(L"C:\\folder\\abc.scr. ") == L".scr");
+ for(auto ext:{L".EXE",L".SCR",L".COM",L".PIF",L".APK",L".IPA"})
+     assert(!allowed(std::wstring(L"C:\\folder\\fake")+ext));
+ assert(allowed(L"document.program.txt")&&allowed(L"C:\\folder\\abc.unknown"));
+ assert(serverRejectsType("error: .apk files can't be shared on storage.to"));
+ assert(!serverRejectsType("connection reset"));
+ auto time=expiryTime(L"2026-12-26T16:00:00Z");
+ assert(time&&time==expiryTime(L"2026-12-27T00:00:00.000+08:00"));
+ assert(expiryTime(L"2024-02-29T23:59:59.123456789Z"));
+ for(auto wrong:{L"2025-02-29T10:00:00Z",L"2026-01-01T24:00:00Z",L"2026-01-01T00:00:00",L"2026-01-01T00:00:00.Z",L"2026-01-01T00:00:00+11:70"})
+     assert(!expiryTime(wrong));
 }
 
