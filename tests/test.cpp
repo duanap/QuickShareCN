@@ -1,4 +1,4 @@
-#include "core.h"
+#include "../src/core.h"
 #include <cassert>
 int main(){
  assert(allowed(L"C:\\中文 空格\\说明.txt"));

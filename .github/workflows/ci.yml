@@ -1,0 +1,25 @@
+name: Windows CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build, test and verify CLI
+        shell: pwsh
+        run: |
+          ./scripts/build.ps1
+          $v=(Get-Content VERSION -Raw).Trim()
+          Compress-Archive dist/* "QuickShareCN-v$v-win-x64.zip"
+          $z=Get-Item "QuickShareCN-v$v-win-x64.zip"
+          "$((Get-FileHash $z).Hash.ToLower())  $($z.Name)" | Set-Content SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v6
+        with:
+          name: portable
+          path: |
+            QuickShareCN-*.zip
+            SHA256SUMS.txt
+          if-no-files-found: error

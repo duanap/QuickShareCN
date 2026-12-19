@@ -1,0 +1,40 @@
+name: Publish verified preview
+on:
+  workflow_run:
+    workflows: ["Windows CI"]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: write
+  actions: read
+concurrency: publish-preview
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          name: portable
+          path: package
+      - name: Publish RC once from the tested main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          tag="v$(cat VERSION)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]] || exit 0
+          [[ "$(cat .github/preview)" == "$tag" ]] || exit 0
+          [[ "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" == "$SHA" ]] || exit 0
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          cd package
+          sha256sum -c SHA256SUMS.txt
+          unzip -t "QuickShareCN-$tag-win-x64.zip"
+          gh release create "$tag" --target "$SHA" --prerelease --title "QuickShareCN $tag" --notes-file ../docs/preview.md "QuickShareCN-$tag-win-x64.zip" SHA256SUMS.txt

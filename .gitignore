@@ -1,5 +1,10 @@
 /dist/
+/cli-temp/
 *.obj
 *.exe
 *.zip
+*.res
 *.pdb
+/app.ico
+/app.manifest
+/version.h

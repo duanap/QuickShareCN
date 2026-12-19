@@ -16,6 +16,13 @@
 #include <vector>
 #include <atomic>
 #include "core.h"
+#include <objidl.h>
+#include <gdiplus.h>
+#include <dwmapi.h>
+#include <wininet.h>
+#include <windowsx.h>
+#include "../imports/qr/qrcodegen.hpp"
+#include <chrono>
 
 namespace fs=std::filesystem;
 using namespace std;
@@ -39,30 +46,22 @@ struct Handle {
     Handle(const Handle&)=delete;
 };
 void check(bool ok,const wchar_t* msg){if(!ok)throw msg;}
-void status(const wstring& s){SetDlgItemTextW(dlg,107,s.c_str());}
-void controls(){
-    for(int i:{101,102,104,105})EnableWindow(GetDlgItem(dlg,i),!busy);
-    EnableWindow(GetDlgItem(dlg,110),busy&&!stop);
-    EnableWindow(GetDlgItem(dlg,111),!busy&&!files.empty()&&linkText.empty());
-    EnableWindow(GetDlgItem(dlg,109),!linkText.empty());
-}
+int pct=0,days=1,limit=0,first=0;
+bool dark=false;
+wstring note;
+void refresh(){InvalidateRect(dlg,nullptr,FALSE);}
+void status(const wstring& s){note=s;refresh();}
 void update(){
-    linkText.clear();
-    SetDlgItemTextW(dlg,108,L"");
-    SendDlgItemMessageW(dlg,106,PBM_SETPOS,0,0);
-    SendDlgItemMessageW(dlg,103,LB_RESETCONTENT,0,0);
-    bytes=0;
+    linkText.clear();note.clear();first=0;bytes=0;
     for(auto& f:files){
-        SendDlgItemMessageW(dlg,103,LB_ADDSTRING,0,(LPARAM)f.c_str());
         error_code ec;
         auto size=fs::file_size(f,ec);
         if(!ec)bytes+=size;
     }
-    status(files.empty()?L"拖入文件或点击添加文件":to_wstring(files.size())+L" 个文件，共 "+to_wstring((bytes+1023)/1024)+L" KB");
-    controls();
+    refresh();
 }
 void validate(const wstring& f){
-    check(allowed(f),L"包含禁止类型或通配符。路径含方括号时请先重命名。");
+    check(allowed(f),L"文件类型不支持，或路径含方括号。请检查文件后再添加。");
     auto a=GetFileAttributesW(f.c_str());
     check(a!=INVALID_FILE_ATTRIBUTES&&!(a&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),L"只能分享可读取的普通文件，不支持目录或链接。");
     error_code ec;
@@ -123,7 +122,7 @@ NOTIFYICONDATAW icon{sizeof(NOTIFYICONDATAW)};
 void notify(const wchar_t* msg){
     icon.hWnd=dlg;icon.uID=1;
     icon.uFlags=NIF_ICON|NIF_INFO;
-    icon.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
+    icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
     icon.dwInfoFlags=NIIF_INFO;
     wcscpy_s(icon.szInfoTitle,L"QuickShareCN");
     wcscpy_s(icon.szInfo,msg);
@@ -132,7 +131,7 @@ void notify(const wchar_t* msg){
     SetTimer(dlg,1,15000,nullptr);
 }
 wstring parse(const string& output,bool group,DWORD code){
-    check(!code,L"上传未完成，可能有部分文件已上传。请检查网络和额度。");
+    check(!code,L"上传失败，请检查网络或额度。部分文件可能已上传。");
     auto pos=output.rfind("\n{");
     auto json=JsonObject::Parse(winrt::to_hstring(output.substr(pos==string::npos?0:pos+1)));
     check(json.GetNamedBoolean(L"is_collection")==group&&
@@ -151,6 +150,7 @@ void upload(int days,int cap){
     auto result=new Result;
     try{
         winrt::init_apartment();
+        if(!InternetGetConnectedState(nullptr,0))throw L"网络连接不可用，请联网后再试。";
         auto exe=cliPath();
         Handle lock;
         lock.h=CreateFileW(exe.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
@@ -207,91 +207,96 @@ void upload(int days,int cap){
     catch(...){result->message=L"未能确认上传结果，请勿盲目重传。";}
     PostMessageW(dlg,Finish,0,(LPARAM)result);
 }
+#include "view.h"
 INT_PTR CALLBACK dialog(HWND h,UINT msg,WPARAM w,LPARAM l){
+    using namespace ui;
+    static int pressed=0;
     switch(msg){
     case WM_INITDIALOG:{
-        dlg=h;
-        DragAcceptFiles(h,TRUE);
-        SendDlgItemMessageW(h,103,LB_SETHORIZONTALEXTENT,3000,0);
-        for(int i=1;i<=7;i++)SendDlgItemMessageW(h,104,CB_ADDSTRING,0,(LPARAM)(to_wstring(i)+L" 天").c_str());
-        for(int c:caps)SendDlgItemMessageW(h,105,CB_ADDSTRING,0,(LPARAM)(c?(to_wstring(c)+L" 次").c_str():L"不限"));
-        for(int i:{104,105})SendDlgItemMessageW(h,i,CB_SETCURSEL,0,0);
-        update();
-        int n=0;
-        auto args=CommandLineToArgvW(GetCommandLineW(),&n);
-        if(args){add(vector<wstring>(args+1,args+n));LocalFree(args);}
+        dlg=h;SetWindowTextW(h,L"QuickShareCN");
+        auto iconHandle=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(1));
+        SendMessageW(h,WM_SETICON,ICON_BIG,(LPARAM)iconHandle);
+        SendMessageW(h,WM_SETICON,ICON_SMALL,(LPARAM)iconHandle);
+        int corner=2;DwmSetWindowAttribute(h,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
+        theme();resize(GetDpiForWindow(h));DragAcceptFiles(h,TRUE);
+        int n=0;auto args=CommandLineToArgvW(GetCommandLineW(),&n);
+        if(args&&n>1)add(vector<wstring>(args+1,args+n));
+        LocalFree(args);return TRUE;
+    }
+    case WM_DPICHANGED:resize(HIWORD(w),(RECT*)l);return TRUE;
+    case WM_SETTINGCHANGE:case WM_THEMECHANGED:theme();return TRUE;
+    case WM_ERASEBKGND:return TRUE;
+    case WM_PAINT:{
+        PAINTSTRUCT ps;auto dc=BeginPaint(h,&ps);render(dc);EndPaint(h,&ps);return TRUE;
+    }
+    case WM_MOUSEWHEEL:scroll(GET_WHEEL_DELTA_WPARAM(w)>0?-1:1);return TRUE;
+    case WM_MOUSEMOVE:{
+        int id=hit(GET_X_LPARAM(l),GET_Y_LPARAM(l));
+        if(id)SetCursor(LoadCursorW(nullptr,IDC_HAND));
+        if(hover!=id){hover=id;refresh();}
+        TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,h,0};TrackMouseEvent(&t);return TRUE;
+    }
+    case WM_MOUSELEAVE:hover=0;refresh();return TRUE;
+    case WM_LBUTTONDOWN:{
+        int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);
+        pressed=hit(x,y);focusId=0;
+        if(!pressed&&y<px(42))SendMessageW(h,WM_NCLBUTTONDOWN,HTCAPTION,GetMessagePos());
+        else SetCapture(h);
         return TRUE;
     }
+    case WM_LBUTTONUP:{
+        int id=pressed;pressed=0;ReleaseCapture();
+        if(id&&id==hit(GET_X_LPARAM(l),GET_Y_LPARAM(l)))act(id);
+        return TRUE;
+    }
+    case WM_CAPTURECHANGED:pressed=0;return TRUE;
     case WM_DROPFILES:{
-        HDROP drop=(HDROP)w;
-        vector<wstring> paths;
+        HDROP drop=(HDROP)w;vector<wstring> paths;
         UINT n=DragQueryFileW(drop,0xffffffff,nullptr,0);
         for(UINT i=0;i<n;i++){
             wchar_t path[32768];
             if(DragQueryFileW(drop,i,path,32768))paths.emplace_back(path);
         }
         DragFinish(drop);
-        if(!busy)add(paths);
+        if(!busy&&linkText.empty())add(paths);
         return TRUE;
     }
-    case WM_COMMAND:
-        if(LOWORD(w)==IDCANCEL){SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
-        if(HIWORD(w)!=BN_CLICKED)return FALSE;
-        if(LOWORD(w)==110&&busy){stop=true;controls();return TRUE;}
-        if(busy)return FALSE;
-        switch(LOWORD(w)){
-        case 101:pick();break;
-        case 102:files.clear();update();break;
-        case 109:status(copyLink()?L"链接已复制":L"剪贴板忙，请手动复制。");break;
-        case 111:{
-            if(files.empty()||!linkText.empty())break;
-            int days=1+(int)SendDlgItemMessageW(h,104,CB_GETCURSEL,0,0);
-            int index=(int)SendDlgItemMessageW(h,105,CB_GETCURSEL,0,0);
-            if(index<0||index>=8||days<1)break;
-            busy=true;stop=false;controls();started=GetTickCount64();
-            status(L"正在初始化上传…");
-            SendDlgItemMessageW(h,106,PBM_SETPOS,0,0);
-            try{worker=thread(upload,days,caps[index]);}
-            catch(...){busy=false;controls();status(L"无法启动上传线程。");}
-            break;
+    case WM_KEYDOWN:
+        if(w==VK_UP||w==VK_DOWN){scroll(w==VK_UP?-1:1);return TRUE;}
+        if(w=='O'&&GetKeyState(VK_CONTROL)<0&&!busy&&linkText.empty()){pick();return TRUE;}
+        if(w=='C'&&GetKeyState(VK_CONTROL)<0&&!linkText.empty()){copied();return TRUE;}
+        if(w==VK_TAB&&!targets.empty()){
+            int n=int(targets.size()),i=0;
+            while(i<n&&targets[i].id!=focusId)i++;
+            focusId=targets[(i+n+(GetKeyState(VK_SHIFT)<0?-1:1))%n].id;refresh();return TRUE;
         }
-        default:return FALSE;
-        }
-        return TRUE;
-    case Progress:{
-        SendDlgItemMessageW(h,106,PBM_SETPOS,w,0);
-        wchar_t info[144];
-        double elapsed=max(0.001,(GetTickCount64()-started)/1000.0);
-        if(files.size()==1)swprintf_s(info,L"上传 %u%%    平均约 %.2f MB/s",(unsigned)w,bytes*w/100.0/elapsed/1000000);
-        else swprintf_s(info,L"按文件数计算已上传 %u%%",(unsigned)w);
-        status(w==100?L"正在确认分享链接…":info);
-        return TRUE;
-    }
+        if(w==VK_SPACE||w==VK_RETURN){if(focusId)act(focusId);return TRUE;}
+        if(w==VK_ESCAPE){SendMessageW(h,WM_CLOSE,0,0);return TRUE;}
+        break;
+    case Progress:pct=int(w);refresh();return TRUE;
     case Finish:{
-        worker.join();busy=false;
+        worker.join();busy=false;focusId=0;
         unique_ptr<Result> result((Result*)l);
         linkText=result->link;
         if(linkText.empty()){status(result->message);notify(L"上传未完成，请查看窗口。");}
-        else{
-            SetDlgItemTextW(h,108,linkText.c_str());
-            SendDlgItemMessageW(h,106,PBM_SETPOS,100,0);
-            auto message=copyLink()?L"分享成功，链接已复制。":L"分享成功，请手动复制链接。";
-            status(message);notify(message);
-        }
-        controls();return TRUE;
+        else{copied();notify(note.c_str());}
+        return TRUE;
     }
-    case WM_TIMER:
-        KillTimer(h,1);Shell_NotifyIconW(NIM_DELETE,&icon);return TRUE;
+    case WM_TIMER:KillTimer(h,1);Shell_NotifyIconW(NIM_DELETE,&icon);return TRUE;
     case WM_CLOSE:
         if(busy){
-            if(MessageBoxW(h,L"停止本地上传？已上传的部分可能保留在远端。",L"QuickShareCN",MB_YESNO|MB_DEFBUTTON2)==IDYES){stop=true;controls();}
-        }else{Shell_NotifyIconW(NIM_DELETE,&icon);EndDialog(h,0);}
+            if(MessageBoxW(h,L"停止本地上传？已上传的部分可能保留在远端。",L"QuickShareCN",MB_YESNO|MB_DEFBUTTON2)==IDYES){stop=true;refresh();}
+        }else{Shell_NotifyIconW(NIM_DELETE,&icon);DestroyWindow(h);}
         return TRUE;
+    case WM_DESTROY:PostQuitMessage(0);return TRUE;
     }
     return FALSE;
 }
 int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
     winrt::init_apartment(winrt::apartment_type::single_threaded);
+    Gdiplus::GdiplusStartupInput input;ULONG_PTR token;
+    if(Gdiplus::GdiplusStartup(&token,&input,nullptr)!=Gdiplus::Ok)return 12;
+    struct Cleanup{ULONG_PTR t;~Cleanup(){Gdiplus::GdiplusShutdown(t);}} cleanup{token};
     if(wstring(args)==L"--self-test"){
         string one=R"(progress
 {"is_collection":false,"file_info":{"url":"https://storage.to/test","expires_at":"2026-12-21T00:00:00Z"}})";
@@ -303,16 +308,25 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR args,int){
             try{parse(bad,false,0);return 2;}catch(...){}
         }
         try{parse(one,false,1);return 3;}catch(...){}
-        INITCOMMONCONTROLSEX testControls{sizeof(testControls),ICC_PROGRESS_CLASS};
-        InitCommonControlsEx(&testControls);
-        HWND window=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,
-            [](HWND,UINT,WPARAM,LPARAM)->INT_PTR{return FALSE;});
-        if(!window)return 6;
-        for(int id=101;id<=111;id++)if(!GetDlgItem(window,id))return 7;
-        DestroyWindow(window);
+        HDC dc=GetDC(nullptr);
+        if(!dc)return 6;
+        for(bool night:{false,true})for(float factor:{1.f,1.5f,2.f}){
+            ui::scale=factor;dark=night;busy=false;files.clear();update();
+            ui::render(dc);if(ui::hit(ui::px(250),ui::px(150))!=6)return 7;
+            files={cliPath(),L"中文 空格.pdf"};update();ui::render(dc);
+            if(ui::hit(ui::px(340),ui::px(460))!=10)return 8;
+            busy=true;pct=65;ui::render(dc);
+            if(ui::hit(ui::px(396),ui::px(460))!=11)return 9;
+            busy=false;linkText=L"https://storage.to/c/test";ui::render(dc);
+            if(ui::hit(ui::px(396),ui::px(460))!=13)return 10;
+        }
+        ReleaseDC(nullptr,dc);
         return 0;
     }
-    INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_PROGRESS_CLASS};
-    InitCommonControlsEx(&ic);
-    return DialogBoxW(inst,MAKEINTRESOURCEW(100),nullptr,dialog)==-1?1:0;
+    HWND h=CreateDialogW(inst,MAKEINTRESOURCEW(100),nullptr,dialog);
+    if(!h)return 11;
+    ShowWindow(h,SW_SHOW);
+    MSG msg{};
+    while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    return 0;
 }
